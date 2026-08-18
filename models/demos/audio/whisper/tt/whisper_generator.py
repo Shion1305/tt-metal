@@ -21,14 +21,20 @@ from models.common.generation_utils import get_logits_processor
 
 from . import ttnn_optimized_functional_whisper
 from .ttnn_optimized_functional_whisper import WHISPER_BATCH_SIZE
+from .whisper_language import (
+    WhisperGenerationResult,
+    build_decoder_prefixes,
+    normalize_requested_languages,
+    select_languages,
+)
 
 
 @dataclass
 class GenerationParams:
     """Dataclass for Whisper generation parameters.
 
-    Note: language, task, and prompt are batch-homogeneous and must be
-    passed as separate parameters to generate().
+    Note: task and prompt are batch-homogeneous and must be passed as separate
+    parameters to generate(). Language may be a single value or one value per row.
     """
 
     temperatures: Union[float, Tuple[float, ...]] = 0.0
@@ -42,8 +48,6 @@ class GenerationParams:
 DEFAULT_AVG_LOGPROB = -0.5
 DEFAULT_NO_SPEECH_PROB = 0.0
 
-# Control timestamp generation via the <|notimestamps|> token
-NOTIMESTAMPS_TOKEN_ID = 50364
 # <|nospeech|> token
 NO_SPEECH_TOKEN_ID = 50363
 
@@ -52,11 +56,6 @@ NO_SPEECH_TOKEN_ID = 50363
 EOS_TOKEN_ID = 50257  # <|endoftext|> token
 TIMESTAMP_TOKEN_START = 50365
 TIMESTAMP_TOKEN_END = 51864  # 1500 tokens = 30 seconds max
-
-# Prompt-related tokens
-STARTOFPREV_TOKEN_ID = 50362  # <|startofprev|> token for prompt conditioning
-STARTOFTRANSCRIPT_TOKEN_ID = 50258  # <|startoftranscript|> token
-MAX_PROMPT_TOKENS = 224  # Maximum number of tokens allowed in prompt
 
 # Upper bound on tokens held while waiting for a multi-byte UTF-8 character to complete during
 # streaming incremental detokenization. A single UTF-8 char is at most 4 bytes, so a legitimate
@@ -606,7 +605,7 @@ class WhisperGenerator:
         op_event = self._op_event
 
         if iter_idx in forced_tokens_dict:
-            forced_val = torch.tensor([forced_tokens_dict[iter_idx]]).repeat(batch_size)
+            forced_val = forced_tokens_dict[iter_idx].clone()
             forced_host = ttnn.from_torch(
                 forced_val[:, None].int(),
                 dtype=ttnn.uint32,
@@ -674,15 +673,55 @@ class WhisperGenerator:
                 results.append(text)
         return results
 
+    def _detect_language_logits(self, trace_key: int, batch_size: int) -> torch.Tensor:
+        """Run Whisper's initial decoder step and return one vocabulary-logit row per input."""
+        input_ids = torch.full(
+            (batch_size, 1),
+            self.config.decoder_start_token_id,
+            dtype=torch.long,
+        )
+        if not self.kv_cache_per_batch_size[trace_key]:
+            input_ids = self._pad_input_32(input_ids, self.config.pad_token_id)
+
+        self._reset_decode_pos(0, batch_size)
+        decoder_hidden_states, decoder_attention_mask = ttnn_optimized_functional_whisper.preprocess_decoder_inputs(
+            config=self.config,
+            input_ids=input_ids,
+            attention_mask=None,
+            parameters=self.parameters.decoder,
+            device=self.mesh_device,
+            decode_pos=0 if self.kv_cache_per_batch_size[trace_key] else None,
+            create_attention_mask=not self.kv_cache_per_batch_size[trace_key],
+            input_mesh_mapper=self.input_mesh_mapper,
+        )
+        decoder_output = ttnn_optimized_functional_whisper.decoder(
+            self.config,
+            decoder_hidden_states,
+            decoder_attention_mask=decoder_attention_mask,
+            encoder_hidden_states=self.encoder_hidden_states_per_size[trace_key],
+            kv_cache=self.kv_cache_per_batch_size[trace_key],
+            current_decode_pos=self.current_decode_pos_per_size[trace_key],
+            cross_attn_cache=self.cross_attn_cache_per_batch_size[trace_key],
+            cross_attn_cache_valid=False,
+            parameters=self.parameters.decoder,
+        )
+        self.cross_attn_cache_valid = True
+
+        decoder_output = ttnn.squeeze(decoder_output, 1)
+        decoder_output = decoder_output @ self.ttnn_linear_weight
+        logits = ttnn.to_torch(decoder_output, mesh_composer=self.output_mesh_composer)
+        return logits[:, 0, :]
+
     def generate(
         self,
         current_batch,
         generation_params: Optional[Union[GenerationParams, List[GenerationParams]]] = None,
-        language: str = "en",
+        language: str | list[str | None] | tuple[str | None, ...] | None = None,
         task: str = "transcribe",
         prompt: Optional[str] = None,
         stream_generation=False,
         return_perf_metrics=False,
+        return_languages=False,
     ):
         """
         Generate transcription for audio batch with persistent trace support.
@@ -690,15 +729,24 @@ class WhisperGenerator:
         Args:
             current_batch: List of (sampling_rate, audio_array) tuples
             generation_params: Single GenerationParams (broadcast to all) or list of per-request generation parameters
-            language: Language code for transcription (batch-homogeneous)
+            language: Optional language code, or one optional code per batch row. None detects language.
             task: Task type ("transcribe" or "translate") (batch-homogeneous)
             prompt: Optional prompt to guide style/spelling (batch-homogeneous)
             stream_generation: Whether to stream tokens
             return_perf_metrics: Whether to return performance metrics
+            return_languages: Include selected language codes in a typed wrapper
 
         Returns:
             Generated transcription and metrics
         """
+        requested_languages = normalize_requested_languages(
+            language,
+            len(current_batch),
+            self.processor,
+            self.generation_config.lang_to_id,
+            task,
+        )
+
         if generation_params is None:
             generation_params = [GenerationParams() for _ in range(len(current_batch))]
         elif isinstance(generation_params, list):
@@ -723,7 +771,6 @@ class WhisperGenerator:
             logprob_threshold.append(params.logprob_threshold)
             no_speech_threshold.append(params.no_speech_threshold)
             return_timestamps.append(params.return_timestamps)
-
         # Invalidate cross-attention cache for new generation
         self._invalidate_cross_attn_cache()
 
@@ -771,6 +818,14 @@ class WhisperGenerator:
         ttnn.synchronize_device(self.mesh_device)
         logger.info(f"Time to encoder states: {(time.time() - start_encode)*1000:.3f}ms")
 
+        language_logits = None
+        if any(language is None for language in requested_languages):
+            language_logits = self._detect_language_logits(trace_key, unpadded_batch_size)
+        selected_languages = select_languages(language_logits, requested_languages, self.generation_config.lang_to_id)
+
+        def format_result(output):
+            return WhisperGenerationResult(output, selected_languages) if return_languages else output
+
         # Collect temperatures to try: flatten per-request temps to unique sequence
         temps_to_try = []
         for t in temperatures:
@@ -783,18 +838,21 @@ class WhisperGenerator:
             temperature = temps_to_try[0] if temps_to_try else 0.0
             logger.info(f"Streaming mode: using temperature {temperature}, skipping quality checks")
 
-            return self._generate_with_temperature(
+            output = self._generate_with_temperature(
                 temperature=temperature,
                 start_encode=start_encode,
                 unpadded_batch_size=unpadded_batch_size,
                 return_perf_metrics=return_perf_metrics,
                 return_timestamps=return_timestamps,
                 audio_durations=audio_durations,
-                language=language,
+                languages=selected_languages,
                 task=task,
                 prompt=prompt,
                 streaming=True,
             )
+            if return_languages:
+                return (format_result(item) for item in output)
+            return output
 
         # Non-streaming mode: Try generation with different temperatures
         best_output = None
@@ -804,24 +862,25 @@ class WhisperGenerator:
             logger.info(f"Trying generation with temperature: {temperature}")
 
             try:
-                output = self._generate_with_temperature(
+                output_generator = self._generate_with_temperature(
                     temperature=temperature,
                     start_encode=start_encode,
                     unpadded_batch_size=unpadded_batch_size,
                     return_perf_metrics=return_perf_metrics,
                     return_timestamps=return_timestamps,
                     audio_durations=audio_durations,
-                    language=language,
+                    languages=selected_languages,
                     task=task,
                     prompt=prompt,
                     streaming=False,
                 )
 
                 # Non-streaming generation - consume the generator
+                output = next(output_generator)
                 if return_perf_metrics:
-                    result_data, avg_logprobs, no_speech_probs, ttft, throughput = next(output)
+                    result_data, avg_logprobs, no_speech_probs, _, _ = output
                 else:
-                    result_data, avg_logprobs, no_speech_probs = next(output)
+                    result_data, avg_logprobs, no_speech_probs = output
 
                 # Check quality for each result
                 all_good = True
@@ -859,10 +918,7 @@ class WhisperGenerator:
 
                 if all_good:
                     logger.info(f"Generation successful with temperature {temperature}")
-                    if return_perf_metrics:
-                        return (result_data, avg_logprobs, no_speech_probs, ttft, throughput)
-                    else:
-                        return (result_data, avg_logprobs, no_speech_probs)
+                    return format_result(output)
 
                 # Track best attempt
                 avg_compression = sum(
@@ -875,10 +931,7 @@ class WhisperGenerator:
                 ) / len(result_data)
                 if avg_compression < best_quality_score:
                     best_quality_score = avg_compression
-                    if return_perf_metrics:
-                        best_output = (result_data, avg_logprobs, no_speech_probs, ttft, throughput)
-                    else:
-                        best_output = (result_data, avg_logprobs, no_speech_probs)
+                    best_output = output
 
             except Exception as e:
                 logger.warning(f"Generation failed with temperature {temperature}: {e}")
@@ -887,12 +940,12 @@ class WhisperGenerator:
         # If all temperatures failed, return best attempt
         logger.warning("All temperature attempts failed quality checks, returning best attempt")
         if best_output is not None:
-            return best_output
+            return format_result(best_output)
         else:
             if any(return_timestamps) if isinstance(return_timestamps, list) else return_timestamps:
                 empty_segments = [[] for _ in range(unpadded_batch_size)]
                 if return_perf_metrics:
-                    return (
+                    output = (
                         empty_segments,
                         torch.zeros(unpadded_batch_size),
                         torch.zeros(unpadded_batch_size),
@@ -900,10 +953,10 @@ class WhisperGenerator:
                         0.0,
                     )
                 else:
-                    return (empty_segments, torch.zeros(unpadded_batch_size), torch.zeros(unpadded_batch_size))
+                    output = (empty_segments, torch.zeros(unpadded_batch_size), torch.zeros(unpadded_batch_size))
             else:
                 if return_perf_metrics:
-                    return (
+                    output = (
                         [""] * unpadded_batch_size,
                         torch.zeros(unpadded_batch_size),
                         torch.zeros(unpadded_batch_size),
@@ -911,11 +964,12 @@ class WhisperGenerator:
                         0.0,
                     )
                 else:
-                    return (
+                    output = (
                         [""] * unpadded_batch_size,
                         torch.zeros(unpadded_batch_size),
                         torch.zeros(unpadded_batch_size),
                     )
+            return format_result(output)
 
     def _generate_with_temperature(
         self,
@@ -925,7 +979,7 @@ class WhisperGenerator:
         return_perf_metrics=False,
         return_timestamps=False,
         audio_durations=None,
-        language="en",
+        languages=None,
         task="transcribe",
         prompt=None,
         streaming=False,
@@ -957,61 +1011,19 @@ class WhisperGenerator:
 
         trace_key = self._get_batch_size_per_device(unpadded_batch_size)
 
-        # Input ids - use forced decoder IDs for translation
-        forced_decoder_ids = self.processor.get_decoder_prompt_ids(language=language, task=task)
-
-        # Keep forced_decoder_ids as tuples with positions
-        # When return_timestamps=True, remove <|notimestamps|> to allow timestamp generation
-        if return_timestamps_for_prefix:
-            # Remove notimestamps token if present
-            forced_decoder_ids = [(pos, tok) for pos, tok in forced_decoder_ids if tok != NOTIMESTAMPS_TOKEN_ID]
-        else:
-            # Add notimestamps token if not present (at the appropriate position)
-            if not any(tok == NOTIMESTAMPS_TOKEN_ID for _, tok in forced_decoder_ids):
-                # Find the last position and add notimestamps after it
-                max_pos = max((pos for pos, _ in forced_decoder_ids), default=0)
-                forced_decoder_ids.append((max_pos + 1, NOTIMESTAMPS_TOKEN_ID))
-
-        # When prompt is provided, the sequence becomes:
-        # <|startofprev|> -> [prompt tokens] -> <|startoftranscript|> -> <|language|> -> <|task|> -> ...
-        if prompt is not None:
-            # Tokenize the prompt
-            prompt_tokens = self.processor.tokenizer.encode(prompt, add_special_tokens=False)
-
-            # Truncate prompt to MAX_PROMPT_TOKENS if needed
-            if len(prompt_tokens) > MAX_PROMPT_TOKENS:
-                logger.warning(f"Prompt has {len(prompt_tokens)} tokens, truncating to {MAX_PROMPT_TOKENS} tokens")
-                prompt_tokens = prompt_tokens[:MAX_PROMPT_TOKENS]
-
-            # Build forced tokens dict
-            forced_tokens_dict = {0: STARTOFPREV_TOKEN_ID}
-            for i, token in enumerate(prompt_tokens):
-                forced_tokens_dict[i + 1] = token
-            # Add <|startoftranscript|> after prompt
-            forced_tokens_dict[len(prompt_tokens) + 1] = STARTOFTRANSCRIPT_TOKEN_ID
-            # Offset for the rest of the forced decoder ids
-            prompt_offset = len(prompt_tokens) + 1  # +1 for <|startofprev|>
-
-            # Shift forced_decoder_ids positions to account for prompt prefix
-            for pos, tok in forced_decoder_ids:
-                forced_tokens_dict[pos + prompt_offset] = tok
-
-        else:
-            # Create a position-to-token mapping
-            forced_tokens_dict = {pos: token_id for pos, token_id in forced_decoder_ids}
-            # Add decoder_start_token at position 0
-            forced_tokens_dict[0] = self.config.decoder_start_token_id
-
-        # Calculate where actual transcription starts (after all forced tokens including prompt)
-        # This is the first position that is NOT a forced token
-        transcription_start_pos = max(forced_tokens_dict.keys()) + 1 if forced_tokens_dict else 0
-
-        # Build the full prefix sequence from forced_tokens_dict
-        prefix_sequence = [forced_tokens_dict[pos] for pos in sorted(forced_tokens_dict.keys())]
-        prefix_len = len(prefix_sequence)
-
-        # Initialize input_ids with the full prefix sequence for proper conditioning
-        input_ids = torch.tensor([prefix_sequence]).repeat(unpadded_batch_size, 1).to(torch.long)
+        if languages is None or len(languages) != unpadded_batch_size:
+            raise ValueError("One selected Whisper language is required per batch row")
+        input_ids = build_decoder_prefixes(
+            processor=self.processor,
+            decoder_start_token_id=self.config.decoder_start_token_id,
+            languages=languages,
+            task=task,
+            return_timestamps=return_timestamps_for_prefix,
+            prompt=prompt,
+        )
+        prefix_len = input_ids.shape[1]
+        transcription_start_pos = prefix_len
+        forced_tokens_dict = {position: input_ids[:, position] for position in range(prefix_len)}
         logits_processor = get_logits_processor(input_ids, self.config)
 
         if not self.kv_cache_per_batch_size[trace_key]:
@@ -1107,7 +1119,6 @@ class WhisperGenerator:
                     self.processor, stream_token_cache, first_transcription_token
                 )
                 current_avg_logprob = torch.stack(log_probs, dim=1).mean(dim=1)
-
                 if return_perf_metrics:
                     yield ttnn_transcription, current_avg_logprob, no_speech_probs, ttft, 0.0, False
                 else:
@@ -1181,7 +1192,7 @@ class WhisperGenerator:
 
                     # Handle forced tokens: overwrite on-device argmax result if needed
                     if i in forced_tokens_dict:
-                        next_tokens = torch.tensor([forced_tokens_dict[i]]).repeat(unpadded_batch_size)
+                        next_tokens = forced_tokens_dict[i].clone()
                         forced_host = ttnn.from_torch(
                             next_tokens[:, None].int(),
                             dtype=ttnn.uint32,
@@ -1242,7 +1253,7 @@ class WhisperGenerator:
                 next_tokens_scores = logits_processor(input_ids, next_token_logits)
 
                 if i in forced_tokens_dict:
-                    next_tokens = torch.tensor([forced_tokens_dict[i]]).repeat(unpadded_batch_size)
+                    next_tokens = forced_tokens_dict[i].clone()
                 else:
                     next_tokens = self._sample_token(next_tokens_scores, temperature)
 
@@ -1435,8 +1446,6 @@ class WhisperGenerator:
                 else:
                     final_result.append(" ".join(seg["text"] for seg in segments_with_timestamps[batch_idx]).strip())
 
-            # Yield final result (works for both streaming and non-streaming)
-            # For streaming mode, include is_final=True to mark this as the final result
             if return_perf_metrics:
                 if streaming:
                     yield final_result, avg_logprob, no_speech_probs, ttft, avg_decode_throughput, True
@@ -1465,7 +1474,6 @@ class WhisperGenerator:
                 final_output.append(decoded_text.strip())
 
             if streaming:
-                # is_final=True indicates this is the final batch-decoded result
                 if return_perf_metrics:
                     yield final_output, avg_logprob, no_speech_probs, ttft, avg_decode_throughput, True
                 else:
