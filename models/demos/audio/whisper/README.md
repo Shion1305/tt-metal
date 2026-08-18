@@ -52,3 +52,5 @@ pytest --disable-warnings models/demos/audio/whisper/demo/demo.py::test_demo_for
 ## Notes:
 - By default, demo tests (Conditional Generation, Audio Classification) run on a single device (1) and all available devices.
 - To run the demo with specific device configurations, provide the desired number of devices under the `mesh_device` parameter.
+- `WhisperGenerator.generate()` accepts either one language name/code for the whole batch or one optional code per batch row. Passing `None` detects that row's language from the initial `<|startoftranscript|>` decoder logits; explicit values preserve forced-language generation.
+- Pass `return_languages=True` to wrap the existing output in `WhisperGenerationResult`, whose `languages` field contains the selected code for every row. The default return value is unchanged.
